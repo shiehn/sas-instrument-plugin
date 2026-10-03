@@ -40,8 +40,12 @@
  */
 
 import { scorePromptMatch, pickTopKWeighted } from '@signalsandsorcery/plugin-sdk';
-import type { PluginHost, InstrumentZone } from '@signalsandsorcery/plugin-sdk';
-import type { InstrumentManifest } from './manifest-types';
+import type {
+  PluginHost,
+  InstrumentZone,
+  InstrumentLibraryScan,
+  InstrumentManifestFields,
+} from '@signalsandsorcery/plugin-sdk';
 
 export interface ResolvedInstrument {
   /** Category folder name, e.g. "plucks" */
@@ -155,8 +159,30 @@ const libraryCache = new Map<string, { version: string; promise: Promise<Instrum
  * invalidates on its own; call this after a re-install at the SAME version.
  */
 export function invalidateInstrumentLibraryCache(root?: string): void {
-  if (root) libraryCache.delete(root);
-  else libraryCache.clear();
+  if (root) {
+    libraryCache.delete(root);
+    pendingRefresh.add(root);
+  } else {
+    libraryCache.clear();
+    refreshAllGen++;
+  }
+}
+
+/**
+ * Host scans to force (`refresh: true`) after an invalidation — the host's own
+ * scan cache (SDK 3.21.0) outlives this renderer's, so dropping ours alone
+ * would just get the host's stale copy back. A root is refreshed once: when it
+ * is pending, or when it hasn't been scanned since the last invalidate-all.
+ */
+const pendingRefresh = new Set<string>();
+let refreshAllGen = 0;
+const scannedAtGen = new Map<string, number>();
+
+function takeRefresh(root: string): boolean {
+  const refresh = pendingRefresh.has(root) || (scannedAtGen.get(root) ?? 0) < refreshAllGen;
+  pendingRefresh.delete(root);
+  scannedAtGen.set(root, refreshAllGen);
+  return refresh;
 }
 
 /** Read the installed pack's version marker (cheap — one small file). '' if absent. */
@@ -260,8 +286,33 @@ export async function loadLibraries(
   return { categories, byCategory, all };
 }
 
-/** The actual filesystem scan + manifest parse (uncached; see {@link loadLibrary}). */
+/** The scan + build (uncached; see {@link loadLibrary}). */
 async function buildLibrary(host: PluginHost, instrumentsRoot: string): Promise<InstrumentLibrary> {
+  return buildLibraryFromScan(await scanLibrary(host, instrumentsRoot));
+}
+
+/**
+ * Phase 1 — the scan. A 3.21.0+ host does it in ONE call (`scanInstrumentLibrary`,
+ * cached in main so it survives renderer reloads); an older host is walked here
+ * with `listAudioFiles` + one `readTextFile` per prompt and manifest. Both give
+ * the same {@link InstrumentLibraryScan}. A failed host scan falls back to the
+ * walk, so a broken new host method can't empty the panel.
+ */
+export async function scanLibrary(host: PluginHost, instrumentsRoot: string): Promise<InstrumentLibraryScan> {
+  if (typeof host.scanInstrumentLibrary === 'function') {
+    try {
+      const scan = await host.scanInstrumentLibrary(instrumentsRoot, { refresh: takeRefresh(instrumentsRoot) });
+      // Paths are joined onto the root WE asked about, exactly as the walk does.
+      return { ...scan, root: instrumentsRoot };
+    } catch (err) {
+      console.warn(`[instrument-resolver] Host scan of ${instrumentsRoot} failed; walking it instead:`, err);
+    }
+  }
+  return walkLibrary(host, instrumentsRoot);
+}
+
+/** The pre-3.21.0 scan: one recursive walk, then one read per flat prompt and per manifest folder. */
+async function walkLibrary(host: PluginHost, instrumentsRoot: string): Promise<InstrumentLibraryScan> {
   // Single recursive scan finds every sample under every category, at every depth.
   // listAudioFiles silently returns [] for a missing root — no try/catch needed.
   const samplePaths = await host.listAudioFiles(instrumentsRoot, {
@@ -269,18 +320,10 @@ async function buildLibrary(host: PluginHost, instrumentsRoot: string): Promise<
     recursive: true,
   });
 
-  if (samplePaths.length === 0) {
-    console.warn(`[instrument-resolver] No samples found under ${instrumentsRoot}; library is empty.`);
-    return { categories: [], byCategory: new Map(), all: [] };
-  }
-
   // Group sample paths by classification. Each path is relative to instrumentsRoot:
   //   "plucks/p.wav"                       → flat (2 segments)
   //   "plucks/hand-test/sources/a.wav"     → inside subdir hand-test (4 segments)
   //   "plucks/multi-zone-test/zones/x.wav" → inside subdir multi-zone-test (4 segments)
-  //
-  // For the flat case we synthesize an instrument inline.
-  // For the subdir case we collect (category, subdir) pairs to look up manifests.
   const flatSpecs: { categoryId: string; filename: string }[] = [];
   const manifestFolders = new Set<string>(); // "<category>/<subdir>"
 
@@ -294,71 +337,89 @@ async function buildLibrary(host: PluginHost, instrumentsRoot: string): Promise<
     const categoryId = segments[0];
 
     if (segments.length === 2) {
-      // Flat shape: <category>/<filename> — collect; built in parallel below.
       flatSpecs.push({ categoryId, filename: segments[1] });
     } else {
-      // Manifest-folder shape: <category>/<subdir>/...
       manifestFolders.add(`${categoryId}/${segments[1]}`);
     }
   }
 
-  // Read manifests + build flat instruments with bounded concurrency — a v3 cold
-  // load is ~5,475 manifest reads; sequential awaits made it a multi-second stall.
+  // Bounded concurrency — a v3 cold load is ~5,475 manifest reads; sequential
+  // awaits made it a multi-second stall.
   const READ_CONCURRENCY = 96;
-  const all: ResolvedInstrument[] = await mapWithConcurrency(
-    flatSpecs,
-    READ_CONCURRENCY,
-    (spec) => buildFlatInstrument(host, instrumentsRoot, spec.categoryId, spec.filename),
-  );
+  const flat = await mapWithConcurrency(flatSpecs, READ_CONCURRENCY, async ({ categoryId, filename }) => ({
+    categoryId,
+    filename,
+    prompt: await host.readTextFile(joinPath(instrumentsRoot, categoryId, `${stripAudioExt(filename)}.txt`)),
+  }));
 
-  // One read per unique manifest folder — bounded-concurrent (see READ_CONCURRENCY).
-  const built = await mapWithConcurrency(
+  const folders = await mapWithConcurrency(
     Array.from(manifestFolders),
     READ_CONCURRENCY,
-    async (folderKey): Promise<ResolvedInstrument | null> => {
+    async (folderKey): Promise<InstrumentLibraryScan['folders'][number]> => {
       const [categoryId, subdir] = folderKey.split('/');
-      const manifestDir = joinPath(instrumentsRoot, categoryId, subdir);
-      const manifestPath = joinPath(manifestDir, 'manifest.json');
-      const raw = await host.readTextFile(manifestPath);
-      if (raw === null) {
-        console.warn(`[instrument-resolver] Skipping ${manifestPath}: no readable manifest.json`);
-        return null;
-      }
-
-      let manifest: InstrumentManifest;
+      const raw = await host.readTextFile(joinPath(instrumentsRoot, categoryId, subdir, 'manifest.json'));
+      if (raw === null) return { categoryId, subdir, manifest: null, error: 'no readable manifest.json' };
       try {
-        manifest = JSON.parse(raw) as InstrumentManifest;
+        return { categoryId, subdir, manifest: JSON.parse(raw) as InstrumentManifestFields };
       } catch (err) {
-        console.warn(`[instrument-resolver] Skipping ${manifestPath}: ${(err as Error).message}`);
-        return null;
+        return { categoryId, subdir, manifest: null, error: (err as Error).message };
       }
-
-      if (manifest.schema_version !== 1 || !Array.isArray(manifest.zones) || manifest.zones.length === 0) {
-        console.warn(`[instrument-resolver] Skipping ${manifestPath}: invalid schema or no zones`);
-        return null;
-      }
-
-      const zones: InstrumentZone[] = manifest.zones.map(z => ({
-        samplePath: resolveZonePath(manifestDir, z.sample),
-        rootKey: z.root_midi,
-        minKey: z.min_midi,
-        maxKey: z.max_midi,
-        openEnded: manifest.open_ended,
-      }));
-
-      return {
-        categoryId,
-        categoryDisplay: manifest.category_display || titleCase(categoryId),
-        instrumentId: manifest.instrument_id,
-        displayName: deriveDisplayName(manifest.prompt, manifest.instrument_id),
-        prompt: manifest.prompt,
-        zones,
-        manifestDir,
-      };
     },
   );
-  for (const inst of built) {
-    if (inst) all.push(inst);
+
+  return { root: instrumentsRoot, version: '', flat, folders };
+}
+
+/**
+ * Phase 2 — the build: pure. Validates each manifest (schema 1, ≥1 zone),
+ * resolves zone paths, derives display names, synthesizes the flat
+ * instruments and sorts. The same scan always builds the same library.
+ */
+export function buildLibraryFromScan(scan: InstrumentLibraryScan): InstrumentLibrary {
+  const instrumentsRoot = scan.root;
+  if (scan.flat.length === 0 && scan.folders.length === 0) {
+    console.warn(`[instrument-resolver] No samples found under ${instrumentsRoot}; library is empty.`);
+    return { categories: [], byCategory: new Map(), all: [] };
+  }
+
+  const all: ResolvedInstrument[] = scan.flat.map(({ categoryId, filename, prompt }) =>
+    buildFlatInstrument(instrumentsRoot, categoryId, filename, prompt),
+  );
+
+  for (const { categoryId, subdir, manifest, error } of scan.folders) {
+    const manifestDir = joinPath(instrumentsRoot, categoryId, subdir);
+    const manifestPath = joinPath(manifestDir, 'manifest.json');
+    if (manifest === null) {
+      console.warn(`[instrument-resolver] Skipping ${manifestPath}: ${error ?? 'no readable manifest.json'}`);
+      continue;
+    }
+    if (
+      typeof manifest !== 'object' ||
+      manifest.schema_version !== 1 ||
+      !Array.isArray(manifest.zones) ||
+      manifest.zones.length === 0
+    ) {
+      console.warn(`[instrument-resolver] Skipping ${manifestPath}: invalid schema or no zones`);
+      continue;
+    }
+
+    const zones: InstrumentZone[] = manifest.zones.map(z => ({
+      samplePath: resolveZonePath(manifestDir, z.sample),
+      rootKey: z.root_midi,
+      minKey: z.min_midi,
+      maxKey: z.max_midi,
+      openEnded: manifest.open_ended as boolean,
+    }));
+
+    all.push({
+      categoryId,
+      categoryDisplay: manifest.category_display || titleCase(categoryId),
+      instrumentId: manifest.instrument_id,
+      displayName: deriveDisplayName(manifest.prompt, manifest.instrument_id),
+      prompt: manifest.prompt,
+      zones,
+      manifestDir,
+    });
   }
 
   const byCategory = new Map<string, ResolvedInstrument[]>();
@@ -379,18 +440,15 @@ async function buildLibrary(host: PluginHost, instrumentsRoot: string): Promise<
   return { categories, byCategory, all };
 }
 
-/** Build a single-zone instrument from a flat <category>/<filename> sample. */
-async function buildFlatInstrument(
-  host: PluginHost,
+/** Build a single-zone instrument from a flat <category>/<filename> sample and its `.txt` prompt (as read). */
+function buildFlatInstrument(
   instrumentsRoot: string,
   categoryId: string,
   filename: string,
-): Promise<ResolvedInstrument> {
+  promptRaw: string | null,
+): ResolvedInstrument {
   const samplePath = joinPath(instrumentsRoot, categoryId, filename);
   const baseName = stripAudioExt(filename);
-  const promptPath = joinPath(instrumentsRoot, categoryId, `${baseName}.txt`);
-
-  const promptRaw = await host.readTextFile(promptPath);
   const prompt = promptRaw ? promptRaw.trim() : '';
 
   return {
