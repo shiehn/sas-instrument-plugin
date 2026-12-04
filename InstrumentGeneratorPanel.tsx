@@ -1667,7 +1667,11 @@ export function InstrumentGeneratorPanel({
   // Scene needs a contract before track generation makes sense — the LLM
   // depends on chord/contract context to voice notes intelligently. Mirror
   // synth-generator + drum-generator's placeholder.
-  if (!sceneContext?.hasContract) {
+  // The placeholder replaces only an empty panel. A scene can hold this panel's tracks without a contract (an
+  // agent's tool, an older or converted project); they play, so the rows still render under a notice and only
+  // adding new tracks waits for a contract.
+  const noContract = !sceneContext?.hasContract;
+  if (noContract && tracks.length === 0) {
     return (
       <div data-testid="no-contract-placeholder-instrument" className="flex items-center justify-center py-8">
         <button
@@ -1707,6 +1711,12 @@ export function InstrumentGeneratorPanel({
 
   return (
     <div data-testid="instrument-section" className="p-2 space-y-2">
+      {noContract && (
+        <div data-testid="no-contract-notice-instrument" className="text-xs text-sas-muted text-center py-1">
+          This scene has no contract: its tracks play, and new ones wait for a contract (in a new scene, or once these
+          tracks are gone).
+        </div>
+      )}
       {host.listImportableTracks && (
         <ImportTrackModal
           host={host}
