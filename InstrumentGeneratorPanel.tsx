@@ -269,6 +269,14 @@ export function InstrumentGeneratorPanel({
   // Live CTA copy (size/description). Seeded with the static fallback, then
   // overwritten by the host registry so it tracks the shipped bundle.
   const [packInfo, setPackInfo] = useState<SamplePackCardInfo>(INSTRUMENT_PACK);
+  // No library at all: neither the stock pack nor any user pack. The panel's own tracks still load and show (a
+  // project made where the pack was installed, opened where it is not), but nothing new is added or generated.
+  const noLibrary = packStatus !== 'current' && userPackCount === 0;
+  const refuseWithoutLibrary = useCallback((): boolean => {
+    if (!noLibrary) return false;
+    host.showToast('warning', 'Sample pack required', 'Install the instrument pack or import your own samples first.');
+    return true;
+  }, [noLibrary, host]);
   const refreshPackStatus = useCallback(async (): Promise<void> => {
     const isCurrent = await host.isSamplePackCurrent(INSTRUMENT_PACK.packId).catch(() => false);
     if (isCurrent) {
@@ -366,7 +374,9 @@ export function InstrumentGeneratorPanel({
       tracksLoadedForSceneRef.current = null;
       return;
     }
-    if (packStatus !== 'current' && userPackCount === 0) return;
+    // Loads with or without a library: the tracks exist and play either way, so the rows must show. It waits only
+    // for the first pack check, so a mount loads once; a pack arriving later reloads and re-arms the samplers below.
+    if (packStatus === 'checking') return;
     tracksLoadedForSceneRef.current = sceneAtStart;
     // Reset sound-history on a full reload so history resets per scene/reopen.
     soundHistory.reset();
@@ -613,6 +623,7 @@ export function InstrumentGeneratorPanel({
   // Declared above the header useEffect because the effect depends on this
   // callback as a stable handler for the header's "+ Add" button.
   const handleAddTrack = useCallback(async (): Promise<void> => {
+    if (refuseWithoutLibrary()) return;
     if (isAddingTrackRef.current) return;
     if (!isConnected) {
       host.showToast('warning', 'Systems not connected');
@@ -722,7 +733,7 @@ export function InstrumentGeneratorPanel({
         host.showToast('error', 'Import failed', err instanceof Error ? err.message : String(err));
       }
     },
-    [host, activeSceneId, isConnected, tracks.length, availableCategories, library, applyInstrumentSound, soundHistory, loadTracks],
+    [host, activeSceneId, isConnected, tracks.length, availableCategories, library, applyInstrumentSound, soundHistory, loadTracks, refuseWithoutLibrary],
   );
 
   // Apply the crossfade volume automation: origin fades out, target fades in
@@ -1003,7 +1014,7 @@ export function InstrumentGeneratorPanel({
     // Hide "+ Add" until SOME library is installed — the stock pack OR ≥1 user
     // pack. In the no-library state the body shows a CTA card and adding tracks
     // would produce silent ones.
-    if (packStatus !== 'current' && userPackCount === 0) {
+    if (noLibrary) {
       onHeaderContent(null);
       return () => { onHeaderContent(null); };
     }
@@ -1331,6 +1342,7 @@ export function InstrumentGeneratorPanel({
   // its role, so the Shuffle button below works on the copy — that's how the
   // user thickens the sound (copy, then shuffle the copy to a different sample).
   const handleCopy = useCallback(async (trackId: string): Promise<void> => {
+    if (refuseWithoutLibrary()) return;
     try {
       const newHandle = await host.duplicateTrack(trackId);
       await loadTracks();
@@ -1339,7 +1351,7 @@ export function InstrumentGeneratorPanel({
       const msg = error instanceof Error ? error.message : 'Copy failed';
       host.showToast('error', 'Copy failed', msg);
     }
-  }, [host, loadTracks]);
+  }, [host, loadTracks, refuseWithoutLibrary]);
 
   // The ▾ button opens the unified drawer to a non-FX tab (History for
   // instruments), or closes it if it's already showing one.
@@ -1418,6 +1430,7 @@ export function InstrumentGeneratorPanel({
       host.showToast('warning', 'Sign In Required', 'Please sign in to generate MIDI');
       return;
     }
+    if (refuseWithoutLibrary()) return;
     if (!library || availableCategories.length === 0) {
       host.showToast('warning', 'Empty library', 'Cannot generate without instruments.');
       return;
@@ -1561,7 +1574,7 @@ export function InstrumentGeneratorPanel({
       updateTrack(trackId, { isGenerating: false, error: msg, generationProgress: 0 });
       host.showToast('error', 'Generation failed', msg);
     }
-  }, [host, tracks, isAuthenticated, library, availableCategories, updateTrack, activeSceneId, soundHistory]);
+  }, [host, tracks, isAuthenticated, library, availableCategories, updateTrack, activeSceneId, soundHistory, refuseWithoutLibrary]);
 
   // Resolve crossfade pairs against live track state. Only COMPLETE pairs (both
   // members present in `tracks`) group into a CrossfadeTrackRow; a half-broken
@@ -1685,32 +1698,43 @@ export function InstrumentGeneratorPanel({
   }
 
   // No stock pack AND no user packs → CTA card, plus a path to import your own.
-  if (packStatus !== 'current' && userPackCount === 0) {
-    return (
-      <div className="space-y-2">
-        <SamplePackCTACard
-          host={host}
-          pack={packInfo}
-          status={packStatus}
-          onDownloadComplete={refreshPackStatus}
-        />
-        {host.openSampleImportWizard && (
-          <div className="text-center">
-            <button
-              data-testid="import-own-samples-cta-instruments"
-              onClick={() => host.openSampleImportWizard?.('instruments')}
-              className="text-sas-muted text-xs hover:text-sas-accent transition-colors underline underline-offset-2"
-            >
-              …or import your own instrument samples
-            </button>
-          </div>
-        )}
-      </div>
-    );
+  const packCta = (status: Exclude<PackStatus, 'current'>): React.ReactElement => (
+    <>
+      <SamplePackCTACard
+        host={host}
+        pack={packInfo}
+        status={status}
+        onDownloadComplete={refreshPackStatus}
+      />
+      {host.openSampleImportWizard && (
+        <div className="text-center">
+          <button
+            data-testid="import-own-samples-cta-instruments"
+            onClick={() => host.openSampleImportWizard?.('instruments')}
+            className="text-sas-muted text-xs hover:text-sas-accent transition-colors underline underline-offset-2"
+          >
+            …or import your own instrument samples
+          </button>
+        </div>
+      )}
+    </>
+  );
+  // The card alone replaces only an empty panel. With tracks already here (made where the pack was installed), the
+  // rows still render with their controls under a notice and the card; only adding or generating waits for a pack.
+  if (packStatus !== 'current' && userPackCount === 0 && tracks.length === 0) {
+    return <div className="space-y-2">{packCta(packStatus)}</div>;
   }
 
   return (
     <div data-testid="instrument-section" className="p-2 space-y-2">
+      {packStatus !== 'current' && userPackCount === 0 && (
+        <div data-testid="no-sample-pack-notice-instrument" className="space-y-2">
+          <div className="text-xs text-sas-muted text-center py-1">
+            No instrument sample pack is installed: these tracks stay listed, and new ones wait for a pack.
+          </div>
+          {packCta(packStatus)}
+        </div>
+      )}
       {noContract && (
         <div data-testid="no-contract-notice-instrument" className="text-xs text-sas-muted text-center py-1">
           This scene has no contract: its tracks play, and new ones wait for a contract (in a new scene, or once these
