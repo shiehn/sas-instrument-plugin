@@ -9,7 +9,7 @@
  *
  * v1 invariants:
  *   - `zones` is disjoint and ordered low->high by `root_midi`
- *   - `loop` is always null (Tracktion SamplerPlugin has no loop API)
+ *   - `loop` is always null (OE SamplerPlugin has no loop API)
  *   - `open_ended` mirrors per-zone playback behaviour
  */
 export interface InstrumentManifestZone {
@@ -56,7 +56,7 @@ export interface InstrumentManifest {
   gate_version?: string;
   enrich_version?: string;
   sources: InstrumentManifestSource[];
-  /** v1 always null — see Tracktion limitation note in the pipeline plan. */
+  /** v1 always null — see OE limitation note in the pipeline plan. */
   loop: InstrumentManifestLoop | null;
   open_ended: boolean;
   zones: InstrumentManifestZone[];

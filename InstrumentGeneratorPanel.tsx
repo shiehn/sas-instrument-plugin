@@ -1266,7 +1266,7 @@ export function InstrumentGeneratorPanel({
   }, [host, updateTrack]);
 
   // --- FX drawer ---
-  // Built-in Tracktion FX were removed in SDK 3.0.0 — the FX tab now shows
+  // Built-in OE FX were removed in SDK 3.0.0 — the FX tab now shows
   // only the 3rd-party section, driven entirely by the externalFxHost prop.
   const toggleFxDrawer = useCallback((trackId: string): void => {
     setTracks(prev => prev.map(t => {
