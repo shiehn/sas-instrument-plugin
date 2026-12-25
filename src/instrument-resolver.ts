@@ -14,7 +14,7 @@
  *   2. Flat WAV/FLAC files (Phase 0.6, drum-pipeline-style output) — single-
  *      zone instruments synthesized on the fly with rootKey=60, range 0-127.
  *        <category>/<id>.wav  + sibling <id>.txt (prompt)
- *      Tracktion's sampler pitch-shifts to the played note for free, so
+ *      OE's sampler pitch-shifts to the played note for free, so
  *      polyphonic pitched playback works without any pipeline work — these
  *      are intentionally cheaper and lower-quality than multi-zone instruments
  *      (no pitch correction, no formant-preserved pre-rendering at extremes).
